@@ -21,7 +21,7 @@ func box(x: float,y: float,w: float,h: float,c: Color,r:=0,border:=Color.TRANSPA
 	if not r and border.a == 0:
 		draw_rect(Rect2(x,y,w,h),c)
 		return
-	var key := [c,r,border,thick]
+	var key:=Vector4i(c.to_rgba32(),r,border.to_rgba32(),thick)
 	if not styles.has(key):
 		var s := StyleBoxFlat.new()
 		s.bg_color = c
@@ -142,6 +142,7 @@ func cyclist(no: int):
 	poly([88,38,114,29,105,36],lit)
 	poly([103,45,123,39,114,46],kit)
 	poly([111,22,130,17,136,33,118,38],WHITE)
+	txt(str(no),122,27,14,INK,true,0)
 	# Arm and glove
 	poly([148,25,161,29,150,52,179,60,175,68,138,63,134,55],skin)
 	poly([135,53,146,59,174,64,174,69,137,63,133,58],tan)
@@ -241,7 +242,7 @@ func racer(pos:Vector2,dir:Vector2,sz:float,no:int,angle:float,sprint:bool,detai
 	var bar:=pt(20,26)
 	var crank:=pt(0,12)
 	var paint:=Color("c3ead0") if no else CYAN
-	rod(pt(-28,0)+Vector2(1,1),pt(29,0)+Vector2(1,1),Color("a0000804"),4.6)
+	rod(pt(-28,0)+Vector2(1,1),pt(29,0)+Vector2(1,1),Color("00080492"),4.6)
 	leg(hip,angle+PI,-1,Color("a55039"))
 	rim(-21,wheel_turn)
 	rim(21,wheel_turn)

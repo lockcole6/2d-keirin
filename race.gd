@@ -1,183 +1,6 @@
-extends RefCounted
+extends "res://riding.gd"
 
-# Pyxel_Keirin の1人用レース。作戦・入力は30Hz、走行は距離と速度から算出。
-# s は内側基準の距離、offset は走路内の連続座標。
-const FPS := 30
-const STRAIGHT := 110.0
-const R_C := 46.0
-const ARC := PI*R_C
-const LAP := 2*STRAIGHT+2*ARC
-const FINISH := 3*LAP
-const METRES := 400.0/LAP
-# One v unit is 10 m/s. The simulation clock runs faster than wall time.
-const STEP_SEC := METRES/10.0
-const KMH_PER_UNIT := 36.0
-const LATERAL_M := 0.28
-const BANK_ANGLE := 31.0*PI/180.0
-const CPU_BANK_ATTACKS := false  # 山下ろしを狙う作戦だけ休止。カントの物理は共通。
-# v=1 は10m/s。高低差1mを速度の二乗に換算する。
-const GRAVITY_V2 := 2.0*9.81/100.0
-const MAX_BANK_V2 := GRAVITY_V2*(OUTER-PACK_OFFSET)*LATERAL_M*sin(BANK_ANGLE)
-const CLIMB_COST := 3.5
-const SIDE_GAP := 3.0
-const SIDE_ACCEL := 0.050
-const BRAKE := 0.025
-const APPROACH := 0.014
-const HEADWAY_TICKS := 15.0
-const EMERGENCY_BRAKE := 0.042
-const JAN_REM := LAP*1.5-STRAIGHT*0.3
-const FINAL_BACK := FINISH-JAN_REM+LAP
-const FINAL_STRAIGHT := FINISH-STRAIGHT*0.5
-const WHEEL := 5.4
-const PASS_WIDTH := SIDE_GAP+0.2
-const GAP := 4.85
-# Keep the 400 m measurement path fixed when adjusting the rideable width.
-const MEASURE_OFFSET := 0.5
-const INNER := -0.25
-const PACK_OFFSET := 1.25
-const MERGE_OFFSET := PACK_OFFSET + SIDE_GAP*0.5
-const OUTER := 22.0
-const CRUISE := 35.0/KMH_PER_UNIT
-const ACCEL_BASE := 40.0/KMH_PER_UNIT
-const LEADERS := [0,3,6]
-const DECISION_TICKS := 6
-const RISE_DELTA := 14.0/KMH_PER_UNIT
-const RISE_SPEED := 54.0/KMH_PER_UNIT  # 打鐘後の仕掛け
-const TOP_SPEED := 70.0/KMH_PER_UNIT
-const TIRED_SP := 33.0/KMH_PER_UNIT
-const LEAD_SPRINT := 60.0/KMH_PER_UNIT
-const DRAIN_START := 41.3/KMH_PER_UNIT
-const DRAIN_K := 0.85
-const DRAFT_K := 0.4
-const BLOCK_MAX_DIFF_KMH := 8.0
-const BLOCK_COST := 6.0
-const BLOCK_CD := 45
-const BLOCK_TAP_WIN := 18
-const STAGGER_FRAMES := 24
-const IN := 1
-const OUT := 2
-const PACE_UP := 4
-const PACE_KMH := [30.0,35.0,40.0,44.0,48.0,52.0,56.0,60.0,65.0,70.0]
-const MAX_PACE := 10
-const START_PACE := 1
-const START_SPEED := PACE_KMH[START_PACE-1]/KMH_PER_UNIT
-const POSITIONING_REM := LAP*2.35
-const RUN_UP := LAP*0.2
-const PACE_HOLD := 10
-const PACE_REPEAT := 6
-const PICKUP_GAP := 14.0
-const PICKUP_SIDE := 2.5
-const PICKUP_DIFF_KMH := 6.0
-const EASE := 8
-const ACTION := 16
-enum Order { NONE, CUT, HOLD, GO, CANCEL }
-const ORDER_NAMES := ["上昇中","前を切れ","突っ張れ","仕掛ける","予約中"]
-
-const NAMES := ["神谷 蓮","黒田 翼","赤城 隼人","青山 陸","片桐 悠","森川 凪","橘 翔太","桜井 岳","紫藤 司"]
-const STYLES := ["先行","捲り","追込"]
-const LINES := ["A","B","C"]
-const POSITIONS := ["先頭","番手","３番手"]
-const HINTS := ["長く踏める。仕掛けどころを読もう","前の動きを見て、外から捲ろう","脚をためて、最後の直線で差そう"]
-
-class Bike:
-	var no: int
-	var group: int
-	var slot: int
-	var style: int
-	var max_sp: float
-	var st_max: float
-	var launch_margin: float
-	var power: int:
-		get: return roundi(max_sp/TOP_SPEED*99)
-	var endurance: int:
-		get: return roundi(st_max/130*99)
-	var energy: float:
-		get: return st/st_max
-	var s := 0.0
-	var offset := PACK_OFFSET
-	var v := START_SPEED
-	var bank_v2 := 0.0  # 下りで得た分。ペダルの設定速度と分けて減衰させる。
-	var pedal_speed:float:
-		get: return sqrt(maxf(0.0,v*v-bank_v2))
-	var bank_apex := -1.0  # CPUが山下ろしを狙うコーナーの中央
-	var climbing := false
-	var st := 0.0
-	var prev_s := 0.0
-	var prev_offset := 0.0
-	var target := 0.0
-	var following := false
-	var advancing := false
-	var adv_timer := 0
-	var rear_wait := 0
-	var winding := false
-	var patience := 0.0  # 0なら早めに動き、1なら脚をためる。再走では同じ値。
-	var yielding_to := -1
-	var yield_until := 0
-	var recovering := false
-	var draft := false
-	var side_draft := false
-	var blocked := false
-	var block_cd := 0
-	var stagger := 0
-	var steer := 0.0
-	var side_v := 0.0
-	var knock := 0.0
-	var tired := false
-	var prev_crank := 0.0
-	var sprinting := false
-	var sprint := false
-	var dq := false
-	var finished := false
-	var fin_key := 0.0
-	var back_key := -1.0
-	var straight_key := -1.0
-	var gap_m := -1.0
-	var closing_time: float:
-		get: return (fin_key-back_key)*STEP_SEC if finished and back_key>=0 else -1.0
-	var time: float:
-		get: return fin_key*STEP_SEC if finished else -1.0
-	var spent_at := -1.0
-	var crank := 0.0
-
-	func reset(i: int):
-		s = 25.0-(i+1)*WHEEL
-		v = START_SPEED
-		bank_v2 = 0.0
-		bank_apex = -1.0
-		climbing = false
-		offset = PACK_OFFSET
-		st = st_max
-		following = false
-		advancing = false
-		adv_timer = 0
-		rear_wait = 0
-		winding = false
-		yielding_to = -1
-		yield_until = 0
-		recovering = false
-		draft = false
-		side_draft = false
-		blocked = false
-		block_cd = 0
-		stagger = 0
-		steer = 0
-		side_v = 0
-		knock = 0
-		tired = false
-		prev_s = s
-		prev_offset = offset
-		target = v
-		sprinting = false
-		sprint = false
-		dq = false
-		finished = false
-		fin_key = 0
-		back_key = -1
-		straight_key = -1
-		gap_m = -1
-		spent_at = -1
-		crank = no*2.1
-		prev_crank = crank
+const Strategy=preload("res://line_strategy.gd")
 
 # field は出走表順、riders は車番順。進路を全員分決めてから同時に動かす。
 var field: Array[Bike] = []
@@ -209,6 +32,7 @@ var cut_count := 0
 var next_ch_timer := 0
 var tap_hist := {}
 var block_until := 0
+var missed_block := -999
 var command_until := 0
 var pending_order := Order.NONE
 var team_order := Order.NONE
@@ -271,6 +95,7 @@ func reset(index: int):
 	next_ch_timer = 0
 	tap_hist = {IN:-9999, OUT:-9999}
 	block_until = 0
+	missed_block = -999
 	command_until = 0
 	pending_order = Order.NONE
 	team_order = Order.NONE
@@ -306,27 +131,6 @@ func _say(text:String, frames:int):
 	message = text
 	message_until = frame+frames
 
-# コーナー中央ほど傾斜が強く、直線では平坦。通常の隊列を高さの基準にする。
-static func bank_angle(s:float) -> float:
-	var x:=absf(fposmod(s,LAP*0.5)-LAP*0.25)
-	return BANK_ANGLE*(1.0-smoothstep(ARC*0.14,ARC*0.5,x))
-
-static func bank_height(s:float, offset:float) -> float:
-	return maxf(0.0,offset-PACK_OFFSET)*LATERAL_M*sin(bank_angle(s))
-
-static func corner_factor(s:float, offset:float) -> float:
-	var x:=fposmod(s,LAP*0.5)
-	var bend:=smoothstep(-10.0,10.0,minf(x,LAP*0.5-x)-STRAIGHT*0.5)
-	var radius_m:=R_C*METRES
-	var width:=(maxf(INNER,offset)-MEASURE_OFFSET)*LATERAL_M
-	return radius_m/(radius_m+bend*width*cos(bank_angle(s)))
-
-static func _forward(b:Bike) -> float:
-	# Lateral and forward components share one speed budget.
-	var lateral:=(b.offset-b.prev_offset)*LATERAL_M/METRES
-	var along:=sqrt(maxf(0.0,b.v*b.v-lateral*lateral))
-	return along*corner_factor(b.s+along*0.5,(b.offset+b.prev_offset)*0.5)
-
 func _update_guide(remaining:float):
 	guide.prev_s = guide.s
 	guide.prev_offset = guide.offset
@@ -346,7 +150,7 @@ func _update_guide(remaining:float):
 func _leader(items:Array[Bike], skip_group:=-1) -> Bike:
 	var first: Bike
 	for b in items:
-		if b.group!=skip_group and (not first or b.s>first.s): first=b
+		if not b.dq and b.group!=skip_group and (not first or b.s>first.s): first=b
 	return first
 
 func _leaders_ahead(b:Bike) -> int:
@@ -392,20 +196,7 @@ func _positioning(active:Array[Bike], remaining:float):
 			b.rear_wait=0
 			continue
 		b.rear_wait+=DECISION_TICKS
-		# 上昇して前に入るまでの時間と消耗を概算。逃げを打つ余地を残す。
-		var pace:=guide.v if pacer else front.v
-		var rise_speed:=(guide.v if pacer else CRUISE)+RISE_DELTA
-		var gain:=rise_speed-pace
-		if gain<0.15: continue
-		var ticks:=(gap+WHEEL)/gain+24.0
-		var fuel:=b.st-ticks*_effort(rise_speed)
-		if fuel<0.35*b.st_max: continue
-		var settle:=(0.73 if b.style==0 else 0.83)+b.patience*0.43
-		if remaining-ticks*pace<LAP*settle: continue
-		# 後方で待つほど動きたくなる。捲り型は中団で脚を残しやすい。
-		var wait:=b.patience*84.0+(20.0 if b.style==1 else 0.0)
-		if rank==1: wait+=46.0
-		var urgency:=b.rear_wait+minf(18.0,gap*0.55)-wait
+		var urgency:=Strategy.rise_priority(b,front,guide if pacer else null,remaining,rank)
 		# 初手が同じ判定で重なったら最後方を優先。前を切った後は通常の争いへ。
 		if cut_count==0 and rank==2 and urgency>0:
 			choice=b
@@ -533,7 +324,7 @@ func _blocks(active:Array[Bike], pressed:int):
 		for action in [IN,OUT]:
 			if not (pressed&action): continue
 			if frame-tap_hist[action]<=BLOCK_TAP_WIN:
-				try_block(me,-1 if action==IN else 1)
+				if not try_block(me,-1 if action==IN else 1): missed_block=frame
 				tap_hist[action]=-9999
 			else:
 				tap_hist[action]=frame
@@ -551,6 +342,12 @@ func team_action() -> Order:
 	if bell: return Order.GO
 	if head.advancing or team_order==Order.HOLD: return Order.NONE
 	return Order.HOLD if _leaders_ahead(head)==0 else Order.CUT
+
+# 表示も実走も同じ判断を使う。ここでは状態を変えない。
+func attack_hint() -> String:
+	var head:=field[me.group*3]
+	if head.tired or head.st<=0 or head.stagger>0: return "今は動けない"
+	return "全力で" if _must_launch(head,true) else "先に踏む"
 
 func _challenger(head:Bike) -> Bike:
 	for i in LEADERS:
@@ -649,6 +446,7 @@ func _action(active:Array[Bike], pressed:int):
 			block_until=frame+FPS
 			_say("番手がブロック成功！",FPS)
 		else:
+			missed_block=frame
 			_say("ブロック空振り" if _guard_in_place(me,guard) else "番手が動けません",FPS)
 
 
@@ -815,62 +613,12 @@ func _advance(b:Bike, active:Array[Bike]) -> float:
 	b.steer=_aim(b,minf(desired,OUTER),0.25)
 	return target
 
-static func _effort(speed:float) -> float:
-	var base:=DRAIN_START
-	return maxf(0.0,speed*speed*speed-base*base*base)*DRAIN_K/(LEAD_SPRINT*LEAD_SPRINT+LEAD_SPRINT*base+base*base)
-
-static func _accel(b:Bike, speed:float) -> float:
-	return lerpf(0.014,0.006,smoothstep(ACCEL_BASE,b.max_sp,speed))
-
-# 踏み始めの加速を含め、風よけなしで走り切れる距離を推定。
-static func _range_left(b:Bike) -> float:
-	var fuel:=b.st
-	var speed:=b.v
-	var distance:=0.0
-	while speed<b.max_sp:
-		speed=minf(b.max_sp,speed+_accel(b,speed))
-		fuel-=_effort(speed)
-		if fuel<0: break
-		distance+=speed
-	return (distance+maxf(fuel,0.0)*b.max_sp/_effort(b.max_sp))*b.launch_margin
-
-# Candidate paths run just clear of each wheel. Reject closed gaps and
-# choose the least lateral travel, preferring the inside on a tie.
-func _opening(b:Bike, active:Array[Bike], reach:float, mate:Bike=null) -> float:
-	var candidates:Array[float]=[]
-	var obstacles:Array[Bike]=[]
-	var obstructed:=false
-	for o in active:
-		if o==b or o==mate or o.s-b.s>reach or o.s-b.s< -GAP-0.45: continue
-		obstacles.append(o)
-		if o.s>b.s and absf(o.offset-b.offset)<SIDE_GAP:
-			obstructed=true
-		candidates.append(o.offset-PASS_WIDTH)
-		candidates.append(o.offset+PASS_WIDTH)
-	if not obstructed: return b.offset
-	var best:=b.offset
-	var cost:=INF
-	for x in candidates:
-		if x<INNER or x>OUTER: continue
-		var travel:=absf(x-b.offset)
-		if travel>cost+0.00001: continue
-		var free:=true
-		for o in obstacles:
-			var beside:=absf(o.s-b.s)<GAP+0.45 and absf(o.offset-b.offset)>=SIDE_GAP
-			if absf(o.offset-x)<SIDE_GAP or (beside and (o.offset-b.offset)*(o.offset-x)<0):
-				free=false
-				break
-		if free and (travel<cost-0.00001 or x<best):
-			best=x
-			cost=travel
-	return best
-
 func _dash(b:Bike, active:Array[Bike]) -> float:
 	b.sprint=not b.tired and b.st>0
 	b.sprinting=true
 	b.winding=false
 	b.yielding_to=-1
-	var desired:=_opening(b,active,minf(FINISH-b.s,GAP+5.5))
+	var desired:=Strategy.opening(b,active,minf(FINISH-b.s,GAP+5.5))
 	# 捲り切った後に外を回り続けない。前輪に重なる間は進路を保つ。
 	if b.slot==0 and b!=me and b.s<FINAL_STRAIGHT and b.offset>PACK_OFFSET:
 		var clear:=true
@@ -900,42 +648,13 @@ func _support(b:Bike, mate:Bike, active:Array[Bike]) -> float:
 		if absf(o.offset-mate.offset)>=SIDE_GAP and absf(o.offset-b.offset)>=SIDE_GAP: continue
 		if o.s<=b.s and (absf(o.offset-mate.offset)>=SIDE_GAP or absf(o.offset-b.offset)<SIDE_GAP): continue
 		b.recovering=true
-		var path:=_opening(b,active,minf(mate.s-b.s,GAP+8.0),mate)
+		var path:=Strategy.opening(b,active,minf(mate.s-b.s,GAP+8.0),mate)
 		b.steer=_aim(b,path,0.32)
 		break
 	return target
 
-# 後方から詰める距離と、後ろから迫る先頭が並ぶまでの時間を比較する。
-func _must_launch(b:Bike) -> bool:
-	if pacer or b.tired or b.st<=0: return false
-	var rem:=FINISH-b.s
-	if rem>LAP*1.25: return false
-	var reach:=_range_left(b)
-	if b.slot!=0 or not bell: return rem<=reach
-	var lead_gap:=0.0
-	var threat:=0.0
-	var defending_ahead:=false
-	for i in LEADERS:
-		var o:=field[i]
-		if o==b or o.dq or o.finished: continue
-		var behind:=b.s-o.s
-		if behind<0:
-			if behind> -WHEEL*2 and o.v>RISE_SPEED: defending_ahead=true
-			lead_gap=maxf(lead_gap,-behind)
-			continue
-		var closing:=o.v*corner_factor(o.s,o.offset)-b.v*corner_factor(b.s,b.offset)
-		if closing>0.07:
-			# 同じ車間でも速度差が大きければ、並ばれるまでの時間は短い。
-			var reaction:=lerpf(55.0,12.0,b.patience)
-			threat=maxf(threat,1.0-smoothstep(9.0,reaction,behind/closing))
-	# 前が空いていても待ち過ぎれば加速が間に合わない。後方では
-	# 前のラインを越える時間も必要なので、脚を使い切る危険を受け入れる。
-	if defending_ahead and b.advancing and rem<LAP*1.06:
-		return true
-	var attack:=reach*(1.0-0.18*b.patience)
-	attack+=minf(lead_gap*3.6,reach*0.26)*lerpf(1.0,0.65,b.patience)
-	var cover:=reach*lerpf(0.70,1.61-0.72*b.patience,threat)
-	return rem<=maxf(attack,cover)
+func _must_launch(b:Bike, instructed:=false) -> bool:
+	return Strategy.must_launch(b,field,pacer,bell,instructed)
 
 # 最後方のままでは先行争いが始まってから届かない。全開の前に外で加速する。
 func _wind_up(b:Bike, active:Array[Bike]) -> float:
@@ -953,7 +672,7 @@ func _wind_up(b:Bike, active:Array[Bike]) -> float:
 	if front.v>RISE_SPEED and gap>=WHEEL*2:
 		b.winding=false
 		return INF
-	var desired:=_opening(b,active,GAP+10)
+	var desired:=Strategy.opening(b,active,GAP+10)
 	b.steer=_aim(b,desired,0.30)
 	return maxf(RISE_SPEED,front.v)
 
@@ -1005,7 +724,7 @@ func _lead(b:Bike, active:Array[Bike]) -> float:
 		# 同じ「仕掛ける」でも、早ければペース9で出て先頭で8に落ち着く。
 		# 踏み切れる距離に入るか相手の圧力が強まれば、そのまま全力に移る。
 		if b.group==me.group and team_order==Order.GO:
-			if not _must_launch(b):
+			if not _must_launch(b,true):
 				_dash(b,active)
 				return _pace_speed(b,9 if _leaders_ahead(b)>0 else 8)
 			team_order=Order.NONE
@@ -1055,8 +774,7 @@ func _cpu_target(b:Bike, active:Array[Bike]) -> float:
 
 func _targets(active:Array[Bike], buttons:int):
 	for b in active:
-		b.draft=false
-		b.side_draft=false
+		b.shelter=0.0
 		b.steer=0.0
 		var others:Array[Bike]=active.duplicate()
 		others.erase(b)
@@ -1064,16 +782,9 @@ func _targets(active:Array[Bike], buttons:int):
 		for o in others:
 			var gap:=o.s-b.s
 			var side:=absf(o.offset-b.offset)
-			if gap>1 and gap<14:
-				if side<=3: b.draft=true
-				elif side<=5 and pacer: b.side_draft=true
+			b.shelter=maxf(b.shelter,shelter_at(gap,side,pacer))
 		if b==me: b.target=_player_target(b,others,buttons)
 		else: b.target=_cpu_target(b,active)
-
-# Extra spacing required to absorb a closing speed without an abrupt stop.
-static func _reserve(rear:Bike, front:Bike) -> float:
-	var closing:=maxf(0.0,rear.v-front.v)
-	return maxf(HEADWAY_TICKS*closing,2*closing+closing*closing/(2.0*APPROACH))
 
 func _steer(active:Array[Bike]):
 	for b in active:
@@ -1113,49 +824,6 @@ func _steer(active:Array[Bike]):
 		b.offset=clampf(b.offset+b.side_v,INNER,OUTER)
 		b.side_v=b.offset-b.prev_offset
 
-static func _pace(b:Bike,front:Bike) -> float:
-	var gap:=front.prev_s-b.s-GAP
-	# Leave two ticks for the tyre gap to settle while braking.
-	var free:=maxf(0.0,gap-0.25)
-	var closing:=sqrt(4*APPROACH*APPROACH+2*APPROACH*free)-2*APPROACH
-	# Compare progress along the inner reference, including the different
-	# radii when the two riders are entering or leaving a bend.
-	var ahead:=front.s-front.prev_s
-	var safe:=(ahead+minf(closing,free/HEADWAY_TICKS))/corner_factor(b.s+b.v*0.5,b.offset)
-	if safe<b.target:
-		b.target=safe
-		if gap<2.0: b.blocked=true
-	return safe
-
-# 脚で出した速度に下りの余力を重ねる。追走・ブレーキ・前輪の制約で
-# 失った分は捨て、進路が空いたときに再加速させない。
-static func _bank_speed(b:Bike, drive:float, safe:float) -> float:
-	var limit:=maxf(b.v-EMERGENCY_BRAKE,safe)
-	var normal:=minf(drive,limit)
-	if b.finished:
-		# ゴール後の惰性走行でも、平地上限を超える間は下りの残りとして記録。
-		b.bank_v2=minf(b.bank_v2,maxf(0.0,normal*normal-b.max_sp*b.max_sp))
-		return normal
-	var old_height:=bank_height(b.prev_s,b.prev_offset)
-	var along:=drive*corner_factor(b.s,b.offset)
-	var dh:=bank_height(b.s+along,b.offset)-old_height
-	b.climbing=dh>0.008
-	# 余力は空気抵抗で減少。上り返しでは最初にこの余力を消費する。
-	var extra:=minf(MAX_BANK_V2,b.bank_v2*0.986-GRAVITY_V2*dh)
-	if dh>0.0:
-		# 上りで失った速度を同じペースのまま瞬時には取り戻せない。
-		if not b.following:
-			normal=minf(normal,b.v+maxf(0.0,b.target-b.v)*0.05)
-		b.st=maxf(0.0,b.st-dh*CLIMB_COST)
-	if extra<=0:
-		b.bank_v2=0.0
-		return sqrt(maxf(0.0,normal*normal+extra))
-	if b.following or b.stagger>0 or b.target<drive-0.001:
-		limit=minf(limit,maxf(normal,maxf(b.target,b.v-BRAKE)))
-	var speed:=minf(sqrt(normal*normal+extra),limit)
-	b.bank_v2=maxf(0.0,speed*speed-normal*normal)
-	return speed
-
 func _move(active:Array[Bike]):
 	var movers:Array[Bike]=active.duplicate()
 	movers.sort_custom(func(a,b): return a.prev_s>b.prev_s if a.prev_s!=b.prev_s else a.no<b.no)
@@ -1192,7 +860,7 @@ func _move(active:Array[Bike]):
 		var brake:=BRAKE*(1.0-0.35*boost) if b.tired else BRAKE
 		var pedal:=b.pedal_speed if not b.finished else b.v
 		var drive:=pedal+clampf(b.target-pedal,-brake,accel)
-		b.v=_bank_speed(b,drive,safe_speed)
+		b.v=_bank_speed(b,drive,safe_speed,ceiling)
 		var ds:=_forward(b)
 		if b.s+ds>ceiling:
 			var allowed:=maxf(0.0,ceiling-b.s)
@@ -1206,11 +874,14 @@ func _move(active:Array[Bike]):
 			_say("%d番車が山下ろし！"%b.no,FPS)
 		# Aerodynamic power grows approximately with the cube of speed.
 		# Normalize excess effort at the pace of a lead rider's sprint.
+		# 追突回避後に確定した位置から、実際に登った高さだけを消費に反映する。
+		var climb:=maxf(0.0,bank_height(b.s,b.offset)-bank_height(b.prev_s,b.prev_offset))
+		b.climbing=climb>0.008
 		var drain:=_effort(b.pedal_speed)
-		if b.draft: drain*=DRAFT_K
-		elif b.side_draft: drain*=0.7
+		drain*=lerpf(1.0,DRAFT_K,b.shelter)
+		drain+=climb*CLIMB_COST
 		if drain>0: b.st=maxf(0.0,b.st-drain)
-		elif not b.climbing: b.st=minf(b.st_max,b.st+0.067)
+		else: b.st=minf(b.st_max,b.st+0.067)
 		if b.st<=0:
 			b.tired=true
 			if b.spent_at<0: b.spent_at=(FINISH-b.s)*METRES
@@ -1234,6 +905,10 @@ func _check_finish(active:Array[Bike]):
 	for b in active:
 		if pacer and b==me and b.s>guide.s+1:
 			b.dq=true
+			b.sprint=false
+			b.following=false
+			pending_order=Order.NONE
+			team_order=Order.NONE
 			finish_frame=frame
 			continue
 		if b.prev_s<FINAL_BACK and b.s>=FINAL_BACK:
@@ -1262,7 +937,7 @@ func _check_finish(active:Array[Bike]):
 				b.gap_m=maxf(0.0,FINISH-lerpf(b.prev_s,b.s,fraction))*METRES
 			if b.finished and b.prev_s<FINISH:
 				fraction=clampf(b.fin_key-(frame-1),0.0,1.0)
-	if all_done or (finish_frame>=0 and frame-finish_frame>90):
+	if all_done:
 		results=order.duplicate()
 
 # Simplified game classification based on actual changes in running order.
@@ -1275,6 +950,13 @@ func winning_move(b:Bike)->String:
 	for other in riders:
 		if other.back_key>=0 and other.back_key<b.back_key: back_rank+=1
 		if other.straight_key>=0 and other.straight_key<b.straight_key: straight_rank+=1
+	# 同ラインの前走者を直線で交わした場合、順位の相殺があっても差し。
+	if b.slot>0:
+		var mate:=field[b.group*3+b.slot-1]
+		if mate.finished and mate.straight_key<b.straight_key and b.fin_key<mate.fin_key: return "差"
+		# 前走者の捲りについていってそのままワンツー。
+		if place==1 and results[0]==mate and mate.back_key<b.back_key and mate.straight_key<b.straight_key and straight_rank==1:
+			return "マ"
 	if straight_rank>place: return "差"
 	if straight_rank<back_rank: return "捲"
 	if back_rank==0: return "逃"

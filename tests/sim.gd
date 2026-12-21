@@ -95,7 +95,12 @@ func _init():
 	race.reset(0)
 	while race.results.is_empty() and race.frame<200:
 		race.step(Race.PACE_UP|Race.OUT)
-	assert(race.me.dq and race.results.back()==race.me and race.frame-race.finish_frame==91)
+	assert(race.me.dq and race.results.is_empty() and race.frame-race.finish_frame>90)
+	while race.results.is_empty() and race.frame<2000: race.step(0)
+	assert(race.results.size()==9 and race.results.back()==race.me)
+	for rider in race.results:
+		assert(rider==race.me or rider.finished)
+	print("PASS early disqualification, eight timed finishes")
 	race.reset(1)
 	var b:=race.me
 	var rival:=race.field[3]

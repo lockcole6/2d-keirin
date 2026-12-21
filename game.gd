@@ -5,7 +5,18 @@ enum {GRID, RUN, PAUSE, RESULT}
 var state := GRID
 var race := Race.new()
 var selected := 1
-var sound := true
+const Audio=preload("res://race_audio.gd")
+const Cue=Audio.Cue
+var audio:=Audio.new()
+var sound:=true:
+	set(value):
+		sound=value
+		audio.enabled=value
+		if not value: audio.silence()
+var fast_forward:=false
+var hit_frame:=-100
+var kick_frame:=-100
+const SKIP_DELAY:=18
 var contacts := {}
 var ready_frame := 0
 var pending := 0
@@ -35,9 +46,6 @@ const BANK := preload("res://radar/bank.png")
 const PAD_IDLE := preload("res://radar/pad.png")
 const PAD_ON := preload("res://radar/lit.png")
 const ACTION_PAD := preload("res://radar/push.png")
-var sounds := {}
-var channels := []
-var channel := 0
 
 func _ready():
 	texture_filter=CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
@@ -45,31 +53,7 @@ func _ready():
 	selected=race.field.find(race.riders[0])
 	get_viewport().size_changed.connect(resize)
 	resize()
-	for i in 5:
-		var p := AudioStreamPlayer.new()
-		add_child(p)
-		channels.append(p)
-	for hz in [330,550,740,880,1100,1320]:
-		var wave := AudioStreamWAV.new()
-		wave.format = AudioStreamWAV.FORMAT_16_BITS
-		wave.mix_rate = 22050
-		var data := PackedByteArray()
-		var length := 0.86 if hz==1100 else (0.34 if hz==1320 else 0.10)
-		data.resize(int(length*22050)*2)
-		for i in data.size()/2:
-			var t := i/22050.0
-			var a = TAU*hz*t
-			var sample := sin(a)+0.38*sin(a*2.02)+0.18*sin(a*3.9)
-			data.encode_s16(i*2,int(5600*sample*minf(1,t*600)*exp(-5*t/length)))
-		wave.data = data
-		sounds[hz] = wave
-
-func play(hz: int):
-	if not sound: return
-	channel = (channel+1)%channels.size()
-	var p: AudioStreamPlayer = channels[channel]
-	p.stream = sounds[hz]
-	p.play()
+	add_child(audio)
 
 func resize():
 	var size:=get_viewport_rect().size
@@ -95,6 +79,10 @@ func _notification(what):
 
 func switch(next: int):
 	state = next
+	if next==RESULT:
+		audio.crowd(false)
+	elif next!=RUN:
+		audio.silence()
 	contacts.clear()
 	keys.clear()
 	race.tap_hist = {Race.IN:-9999, Race.OUT:-9999}
@@ -102,6 +90,10 @@ func switch(next: int):
 	resize()
 
 func start():
+	audio.silence()
+	fast_forward=false
+	hit_frame=-100
+	kick_frame=-100
 	race.reset(selected)
 	accumulator = 0
 	ready_frame = 0
@@ -113,7 +105,7 @@ func start():
 func shuffle_field():
 	race.draw_field(randi())
 	selected = race.field.find(race.riders[0])
-	play(740)
+	audio.play(Cue.CHANGE)
 	switch(GRID)
 
 func press(p: Vector2,id: int):
@@ -121,7 +113,7 @@ func press(p: Vector2,id: int):
 	var audio_center:=Vector2(364,32) if state==GRID else Vector2(333,HEADER_H-22)
 	if state in [GRID,RUN] and p.distance_to(audio_center) < 22:
 		sound = not sound
-		play(740)
+		audio.play(Cue.CHANGE)
 		queue_redraw()
 		return
 	match state:
@@ -142,6 +134,8 @@ func press(p: Vector2,id: int):
 		RUN:
 			if Rect2(355,HEADER_H-44,45,44).has_point(p):
 				switch(PAUSE)
+			elif race.finish_frame>=0:
+				if skip_rect().has_point(p): request_results()
 			elif p.y >= PAD[Race.PACE_UP].position.y+bottom_shift+PAD_SHIFT-3:
 				set_contact(id,p)
 		PAUSE:
@@ -164,7 +158,7 @@ func action_down(action: int):
 
 func set_contact(id: int,p: Vector2):
 	# 指示はタッチ開始時に決定。押している間にボタンの構成が変わっても再発動しない。
-	if contacts.get(id,0) ==Race.ACTION: return
+	if contacts.get(id,0)==Race.ACTION: return
 	p.y-=bottom_shift+PAD_SHIFT
 	var action:=0
 	for a in PAD:
@@ -193,7 +187,9 @@ func _input(event):
 			elif state==PAUSE: switch(RUN)
 			elif state==RESULT: switch(GRID)
 		elif state==RUN:
-			if KEY_ACTION.has(k):
+			if race.finish_frame>=0:
+				if k in [KEY_ENTER,KEY_SPACE]: request_results()
+			elif KEY_ACTION.has(k):
 				keys[k]=KEY_ACTION[k]
 				action_down(keys[k])
 		elif state==GRID:
@@ -219,36 +215,63 @@ func _input(event):
 		var id: int = event.index if event is InputEventScreenDrag else -1
 		if contacts.has(id): set_contact(id,p)
 
-func announce(t: String,hz: int):
-	banner=t
-	expires=elapsed+2.2
-	play(hz)
+func skip_rect()->Rect2:
+	return Rect2(24,page_h-95,352,60)
+
+func request_results():
+	if race.finish_frame>=0 and race.frame-race.finish_frame>=SKIP_DELAY:
+		fast_forward=true
+		audio.silence()
+
+func _race_tick(buttons:int):
+	var cuts:=race.cut_count
+	var block:=race.block_until
+	var last:=race.last_lap
+	var red:=race.akaban
+	var kick:=race.next_kick
+	race.step(buttons|pending,pending)
+	pending=0
+	elapsed=race.frame*DT
+	if race.frame==race.finish_frame:
+		contacts.clear()
+		keys.clear()
+		if race.me.dq:
+			audio.play(Cue.FOUL)
+		else:
+			banner="%d 着でフィニッシュ！"%(race.order.find(race.me)+1)
+			audio.play(Cue.FINISH)
+		return
+	if race.bell_strike: audio.play(Cue.BELL)
+	if race.last_lap and not last: audio.play(Cue.LAST)
+	if race.cut_count!=cuts or (race.akaban and not red): audio.play(Cue.CHANGE)
+	if race.finish_frame>=0: return
+	if race.block_until!=block:
+		hit_frame=race.frame
+		audio.play(Cue.HIT)
+	elif race.missed_block==race.frame:
+		audio.play(Cue.MISS)
+	if race.next_kick!=kick:
+		kick_frame=race.frame
+		audio.play(Cue.KICK)
 
 func _process(delta):
 	if state!=RUN: return
-	accumulator += minf(delta,0.25)
+	if fast_forward:
+		# 着順・着差は通常の固定ステップで計算し、描画ごとに処理を分割する。
+		for i in 60:
+			if not race.results.is_empty(): break
+			race.step(0)
+	else:
+		accumulator += minf(delta,0.25)
 	var buttons:=controls()
 	while accumulator>=DT and race.results.is_empty():
 		accumulator-=DT
 		if ready_frame<=90:
-			if ready_frame%30==0: play(880 if ready_frame==90 else 550)
+			if ready_frame%30==0: audio.play(Cue.START if ready_frame==90 else Cue.SELECT)
 			ready_frame+=1
 			continue
-		var done:=race.me.finished
-		var dq:=race.me.dq
-		var cuts:=race.cut_count
-		var block:=race.block_until
-		var last:=race.last_lap
-		var red:=race.akaban
-		race.step(buttons|pending,pending)
-		pending=0
-		elapsed=race.frame*DT
-		if race.bell_strike: play(1100)
-		if race.last_lap and not last: play(880)
-		if race.cut_count!=cuts or (race.akaban and not red): play(740)
-		if race.block_until!=block or (race.me.dq and not dq): play(330)
-		if not done and race.me.finished:
-			announce("%d 着でフィニッシュ！"%(race.order.find(race.me)+1),1320)
+		_race_tick(buttons if race.finish_frame<0 else 0)
+	audio.crowd(not fast_forward and race.last_lap and race.results.is_empty())
 	if not race.results.is_empty():
 		lock_until=Time.get_ticks_msec()+400
 		switch(RESULT)
@@ -265,8 +288,11 @@ func _draw():
 			draw_set_transform(Vector2(0,bottom_shift*0.5))
 			panel(32,228,336,302,CARD,LIME,16)
 			txt("一時停止",200,256,21,WHITE,true,0)
-			txt("↑↓でペース調整　指示は上がZ・下がX",200,282,12,WHITE,true,0)
-			txt("左右は押す間だけ移動　・　２連打でブロック",200,302,12,MUTED,false,0)
+			if race.finish_frame>=0:
+				txt("レースに戻ると観戦を再開します",200,286,13,WHITE,true,0)
+			else:
+				txt("↑↓でペース調整　右ボタンはZ",200,282,12,WHITE,true,0)
+				txt("左右は押す間だけ移動　・　２連打でブロック",200,302,12,MUTED,false,0)
 			button(52,329,296,54,"レースに戻る",true)
 			button(52,393,296,53,"最初から走る")
 			button(52,453,296,55,"出走表に戻る")
@@ -298,7 +324,7 @@ func lineup_x(i:int)->float:
 
 func select_rider(rider:Race.Bike):
 	selected=race.field.find(rider)
-	play(550)
+	audio.play(Cue.SELECT)
 	queue_redraw()
 
 func grid_screen():
@@ -314,7 +340,6 @@ func grid_screen():
 	draw_set_transform(Vector2(197,65),0,Vector2(0.81,0.81))
 	cyclist(sel.no)
 	draw_set_transform(Vector2.ZERO)
-	txt(str(sel.no),296,87,11,INK,true,0)
 	box(0,157,400,47,INK)
 	txt("%sライン  /  %s"%[Race.LINES[sel.group],Race.POSITIONS[sel.slot]],27,79,12,GROUPS[sel.group],true)
 	number(sel.no,42,108,30)
@@ -424,7 +449,7 @@ func stadium(status:String):
 	track_surface()
 	var gap:=clampf(bank_ry*0.262,22,46)
 	var size:=clampi(roundi(gap*1.08),28,41)
-	var b:=race.me
+	var b:=focus_rider()
 	var label_size:=mini(17,mini(maxi(12,roundi(gap*0.49)),floori(212.0/maxi(1,status.length()))))
 	var half:=minf(113,status.length()*label_size*0.5+11)
 	if half<96:
@@ -440,7 +465,10 @@ func stadium(status:String):
 		var x:=104+i*24
 		var y:=bank_y+gap
 		var item:=race.order[i]
-		if item==b:
+		if item.dq:
+			box(x-9,y-8,18,16,Color("2b1510"),3,RED)
+			txt("失",x,y-1,11,RED,true,0)
+		elif item==b:
 			glow(x,y,42,35,Color("ffab0080"))
 			box(x-11,y-11,22,22,INK,5,AMBER,2)
 			box(x-8,y-8,16,16,AMBER,3)
@@ -454,10 +482,23 @@ func stadium(status:String):
 
 # Simulation runs at 30 Hz. Sample the same instant for the two cameras,
 # the track markings and the pedals, including on high refresh displays.
+func retire_progress() -> float:
+	return clampf((race.frame-race.finish_frame+blend)/42.0,0.0,1.0)
+
+func focus_rider() -> Race.Bike:
+	if race.finish_frame>=0:
+		for rider in race.order:
+			if not rider.finished and not rider.dq: return rider
+	return race.me
+
 func view_s(b:Race.Bike) -> float:
+	if b.dq:
+		var t:=retire_progress()
+		return b.s+b.v*42*t*(1.0-0.52*t)
 	return lerpf(b.prev_s,b.s,blend)
 
 func view_side(b:Race.Bike) -> float:
+	if b.dq: return lerpf(b.offset,Race.OUTER,smoothstep(0.0,0.84,retire_progress()))
 	return lerpf(b.prev_offset,b.offset,blend)
 
 func view_crank(b:Race.Bike) -> float:
@@ -470,7 +511,8 @@ func draw_pack():
 	for b in riders:
 		if b!=race.me and not b.dq: miniature(view_s(b),view_side(b),b.no,view_crank(b),b.sprint)
 	var me:=race.me
-	if not me.dq: miniature(view_s(me),view_side(me),me.no,view_crank(me),me.sprint)
+	if not me.dq or retire_progress()<1:
+		miniature(view_s(me),view_side(me),me.no,view_crank(me),me.sprint)
 
 func miniature(s:float,offset:float,no:int,crank:float,attack:bool):
 	var p:=track_pos(s,offset)
@@ -479,6 +521,12 @@ func miniature(s:float,offset:float,no:int,crank:float,attack:bool):
 	var slope:=(bike.offset-bike.prev_offset)/ds
 	var dir:=(track_pos(s+0.4,offset+0.4*slope)-track_pos(s-0.4,offset-0.4*slope)).normalized()
 	var radial:=Vector2(-dir.y,dir.x)
+	if bike.dq:
+		var alpha:=1.0-smoothstep(0.62,1.0,retire_progress())
+		draw_line(p-dir*6,p+dir*6,Color(INK,alpha),4.5,true)
+		draw_circle(p,3,Color(COLORS[no-1],alpha))
+		draw_arc(p,8,0,TAU,24,Color(RED,alpha),1.5,true)
+		return
 	var mine:=no==race.me.no
 	# True overhead projection, keeping the rider centered on the simulated line.
 	var kit:Color=COLORS[no-1] if no else CYAN
@@ -589,7 +637,9 @@ func draw_road():
 					road_point(s+0.39,b),road_point(s,b)]),WHITE if (i+j)%2 else INK)
 
 func tracking_camera():
-	camera_s=view_s(race.me)
+	camera_s=view_s(focus_rider())
+	if race.finish_frame>=0:
+		camera_s=lerpf(view_s(race.me),camera_s,smoothstep(0.15,0.8,retire_progress()))
 	var shift:=fposmod(camera_s*1.45,560)
 	for i in 2:
 		draw_texture_rect(SKYLINE,Rect2(i*560-shift,0,560.25,close_h*0.51),false)
@@ -598,15 +648,31 @@ func tracking_camera():
 	if not race.gone: riders.append(race.guide)
 	riders.sort_custom(func(a,b): return view_side(a)<view_side(b))
 	for b in riders:
-		if not b.dq: close_rider(b)
-	if not race.me.dq:
+		if not b.dq or retire_progress()<1: close_rider(b)
+	if race.finish_frame<0:
 		var p:=road_point(camera_s,view_side(race.me))
 		var y:=p.y-65*CLOSE_SCALE*depth_scale(view_side(race.me))
 		poly([p.x-7,y,p.x+7,y,p.x,y+11],INK)
 		poly([p.x-5,y+1,p.x+5,y+1,p.x,y+9],AMBER)
+	feedback()
 	# Keep passing riders inside the portrait canvas on wider screens.
 	box(-500,0,500,close_h,Color("000906"))
 	box(400,0,500,close_h,Color("000906"))
+
+# 集団やタッチ位置を揺らさず、追跡ビューの縁だけに手応えを出す。
+func feedback():
+	if race.finish_frame>=0: return
+	var impact:=1.0-clampf((race.frame-hit_frame+blend)/9.0,0,1)
+	if impact>0:
+		var p:=road_point(camera_s,view_side(race.me))-Vector2(0,24)
+		glow(p.x,p.y,168,96,Color(CYAN,impact*0.44))
+		draw_arc(p,34+25*(1.0-impact),0,TAU,40,Color(CYAN,impact*0.85),2.0,true)
+	var push:=1.0-clampf((race.frame-kick_frame+blend)/6.0,0,1)
+	if push<=0: return
+	for i in 8:
+		var x:=float((i*71+kick_frame*7)%90)+(0.0 if i<4 else 320.0)
+		var y:=close_h*(0.15+0.098*((i*3)%8))
+		ln(x-50*(1-push),y,x+16+26*push,y-1,Color(AMBER if i%2 else WHITE,0.65*push),1.6)
 
 func close_rider(b:Race.Bike):
 	var s:=view_s(b)
@@ -619,7 +685,10 @@ func close_rider(b:Race.Bike):
 	var slope:=(b.offset-b.prev_offset)/maxf(b.s-b.prev_s,0.1)
 	var tangent:=road_point(s+0.5,offset+slope*0.5)-road_point(s-0.5,offset-slope*0.5)
 	var dir:=tangent.normalized()
-	if b==race.me:
+	if b.dq:
+		# 退避後は外側の画面下へ抜ける。レースの座標には書き戻さない。
+		p.y+=smoothstep(0.63,1.0,retire_progress())*90.0
+	if b==race.me and not b.dq:
 		glow(p.x,p.y,112*sz,25,Color("ffba00a0"))
 		for side in [-1,1]:
 			var contact:Vector2=p+dir*side*21*sz
@@ -655,6 +724,9 @@ func action_pad(rect:Rect2,down:bool):
 		var order:=race.team_action()
 		label=Race.ORDER_NAMES[order]
 		match order:
+			Race.Order.GO:
+				hint=race.attack_hint()
+				disabled=head.tired or head.st<=0 or head.stagger>0
 			Race.Order.CANCEL: hint=Race.ORDER_NAMES[race.pending_order]+"・解除"
 			Race.Order.CUT: hint="出切って緩める"
 			Race.Order.HOLD: hint="前を守る"
@@ -712,7 +784,7 @@ func dashboard(phase:String,accent:Color):
 		var x:=j*134
 		box(x,HEADER_H-3,132,3,Color("22432f"))
 		box(x,HEADER_H-3,132*clampf(progress-j,0,1),3,accent)
-	var metres:=maxi(0,ceili((Race.FINISH-view_s(race.me))*Race.METRES))
+	var metres:=maxi(0,ceili((Race.FINISH-view_s(focus_rider()))*Race.METRES))
 	txt("残り",207,y,12,WHITE,true,0,0.07)
 	glow(255,y,101,42,Color("5bff9722"))
 	txt(str(metres),280,y-2,24 if metres>=1000 else 29,WHITE,true,1,0.12)
@@ -765,6 +837,7 @@ func race_screen():
 	var phase_color := RED if b.dq else (LIME if race.last_lap else (AMBER if race.bell else (RED if race.red else LIME)))
 	var status = Race.HINTS[b.style]
 	if ready_frame<=90: status="スタートまで  %d"%maxi(1,3-floori(ready_frame/30.0))
+	elif race.finish_frame>=0 and retire_progress()>=0.8: status="観戦　%d番車を追跡"%focus_rider().no
 	elif b.dq: status="誘導員追い抜きで失格"
 	elif b.time>=0: status=banner
 	elif b.s>=Race.FINAL_STRAIGHT: status="もがくを連打！"
@@ -778,25 +851,26 @@ func race_screen():
 	tracking_camera()
 	draw_set_transform(Vector2.ZERO)
 	var y:=camera_y+close_h
+	if race.finish_frame>=0:
+		spectator_panel(y)
+		return
 	box(10,y,380,HUD_H,Color("081f17"),5)
 	box(20,y+4,22,17,Color("ffdb36"),3)
 	txt(str(b.no),31,y+11,13,INK,true,0,0.12)
-	txt(Race.NAMES[b.no-1],50,y+12,13,WHITE,true)
-	box(111,y+6,1,13,Color("335042"))
-	if b.dq:
-		txt("失格",123,y+12,12,RED,true)
-	else:
-		txt(str(race.order.find(b)+1),137,y+11,16,WHITE,true,1,0.12)
-		txt("位",141,y+12,11,WHITE,true)
+	var rider_name:String=Race.NAMES[b.no-1]
+	var size:=13 if B.get_string_size(rider_name,HORIZONTAL_ALIGNMENT_LEFT,-1,13).x<=63 else 12
+	txt(rider_name,50,y+12,size,WHITE,true)
+	box(120,y+6,1,13,Color("335042"))
+	txt(str(race.order.find(b)+1),145,y+11,16,WHITE,true,1,0.12)
+	txt("位",149,y+12,11,WHITE,true)
 	box(20,y+24,360,1,Color("355541"))
 	stamina_meter(y+35,b.energy)
 	pace_meter(y+53.5)
 	var info:="設定 %d"%race.pace_level
 	var color:=MUTED
-	if b.dq: info="失格"; color=RED
-	elif b.time>=0: info="ゴール"
-	elif b.stagger>0: info="ブロックを受けた！"; color=RED
+	if b.stagger>0: info="ブロックを受けた！"; color=RED
 	elif race.block_until>race.frame: info="ブロック成功"; color=CYAN
+	elif race.frame-race.missed_block<16: info="ブロック空振り"; color=AMBER
 	elif b.tired: info="スタミナ切れ"; color=RED
 	elif b.blocked and b.sprint: info="前が詰まっています"; color=RED
 	elif b.bank_v2>0.065: info="山下ろし"; color=CYAN
@@ -807,15 +881,32 @@ func race_screen():
 		info="自動追走"
 		color=LIME
 	elif controls()&(Race.PACE_UP|Race.EASE): color=WHITE
-	var draft:=b.draft and (not b.blocked or b.following) and b.time<0 and not b.dq and b.stagger<=0
+	var draft:=b.shelter>0
 	var right:=322 if draft else 380
 	var width:=maxi(63,info.length()*11+12)
 	box(right-width,y+4,width,16,Color("12382b"),4)
 	txt(info,right-width*0.5,y+12,11,color,true,0)
 	if draft:
 		box(327,y+4,53,16,Color("31291a"),4)
-		txt("風よけ",353,y+12,11,Color("ffc266"),true,0)
+		txt("風よけ弱" if b.side_draft else "風よけ",353,y+12,11,Color("ffc266"),true,0)
 	pad()
+
+func spectator_panel(y:float):
+	var me:=race.me
+	var focus:=focus_rider()
+	var count:=0
+	for r in race.riders:
+		if not r.dq and not r.finished: count+=1
+	panel(14,y+12,372,94,CARD,RED if me.dq else LIME,10)
+	number(me.no,40,y+40,27)
+	txt(Race.NAMES[me.no-1],65,y+39,17,WHITE,true)
+	txt("失格" if me.dq else "%d着"%(race.order.find(me)+1),363,y+38,23,RED if me.dq else LIME,true,1)
+	ln(27,y+61,373,y+61,Color("335042"))
+	txt("誘導員追い抜き" if me.dq else "走行中　%d人"%count,31,y+82,14,MUTED,true)
+	txt("追跡　%d番車"%focus.no,364,y+82,14,CYAN,true,1)
+	var r:=skip_rect()
+	var enabled:=race.frame-race.finish_frame>=SKIP_DELAY and not fast_forward
+	button(int(r.position.x),int(r.position.y),int(r.size.x),int(r.size.y),"集計中…" if fast_forward else "結果を見る",enabled)
 
 # Approximate margins for the game. Use wheel fractions for close finishes,
 # then quarter lengths and half lengths, measured from the previous finisher.
