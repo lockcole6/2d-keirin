@@ -13,6 +13,9 @@ const METRES := 400.0/LAP
 const STEP_SEC := METRES/10.0
 const KMH_PER_UNIT := 36.0
 const LATERAL_M := 0.28
+const BEND_COST := 0.60
+const LATERAL_COST := 0.80
+const MERGE_MARGIN := 0.50
 const BANK_ANGLE := 31.0*PI/180.0
 const CPU_BANK_ATTACKS := false  # 山下ろしを狙う作戦だけ休止。カントの物理は共通。
 # v=1 は10m/s。高低差1mを速度の二乗に換算する。
@@ -26,8 +29,11 @@ const APPROACH := 0.014
 const HEADWAY_TICKS := 15.0
 const EMERGENCY_BRAKE := 0.042
 const JAN_REM := LAP*1.5-STRAIGHT*0.3
+const FINAL_HOME := FINISH-LAP
 const FINAL_BACK := FINISH-JAN_REM+LAP
+const FINAL_CORNER4 := FINISH-70.0
 const FINAL_STRAIGHT := FINISH-STRAIGHT*0.5
+const MARK_GAP_M := 6.8
 const WHEEL := 5.4
 const PASS_WIDTH := SIDE_GAP+0.2
 const GAP := 4.85
@@ -46,6 +52,10 @@ const RISE_SPEED := 54.0/KMH_PER_UNIT  # 打鐘後の仕掛け
 const TOP_SPEED := 70.0/KMH_PER_UNIT
 const TIRED_SP := 33.0/KMH_PER_UNIT
 const LEAD_SPRINT := 60.0/KMH_PER_UNIT
+const MIN_KMH := [58.0,64.5,67.5]
+const MAX_KMH := [60.5,67.5,70.0]
+const FADE_FROM := 0.50
+const FADE_KMH := 15.0
 const DRAIN_START := 41.3/KMH_PER_UNIT
 const DRAIN_K := 0.85
 const DRAFT_K := 0.4
@@ -62,7 +72,17 @@ const MAX_PACE := 10
 const START_PACE := 1
 const START_SPEED := PACE_KMH[START_PACE-1]/KMH_PER_UNIT
 const POSITIONING_REM := LAP*2.35
-const RUN_UP := LAP*0.2
+const RUN_UP := LAP*0.16
+# 誘導員はバックストレッチの中央から出る。9人とも直線に並び、残り約1000mで始まる。
+const START_S := LAP*0.5
+# ハンドル投げ。押してから THROW_PEAK フレーム後に最も前へ出て、その後は戻って少し失速する。
+const THROW_REACH := 1.5
+const THROW_PEAK := 5
+const THROW_HOLD_END := 10
+const THROW_RECOVER := 6
+const THROW_CUE_END := 3
+const THROW_LOSS := 0.4
+const THROW_READY := 20.0  # ゴールまでこのフレーム数以内なら受け付ける。
 const PACE_HOLD := 10
 const PACE_REPEAT := 6
 const PICKUP_GAP := 14.0
@@ -107,14 +127,17 @@ class Bike:
 	var target := 0.0
 	var following := false
 	var advancing := false
-	var adv_timer := 0
+	var stalled_ticks := 0
+	var boxed_ticks := 0
 	var rear_wait := 0
 	var winding := false
 	var patience := 0.0  # 0なら早めに動き、1なら脚をためる。再走では同じ値。
 	var yielding_to := -1
 	var yield_until := 0
+	var conceding := false  # 外で勝負を降りたときは、内の最後尾まで引き切る
 	var recovering := false
 	var shelter := 0.0
+	var shelter_source: Bike
 	var draft:bool:
 		get: return shelter>=0.9
 	var side_draft:bool:
@@ -132,8 +155,16 @@ class Bike:
 	var dq := false
 	var finished := false
 	var fin_key := 0.0
+	var home_key := -1.0
 	var back_key := -1.0
+	var c4_key := -1.0
 	var straight_key := -1.0
+	var home_lead_ticks := 0
+	var hb_ticks := 0
+	var bg_ticks := 0
+	var wind_ticks_bg := 0
+	var shelter_sum_bg := 0.0
+	var shelter_from: Array[float] = []
 	var gap_m := -1.0
 	var closing_time: float:
 		get: return (fin_key-back_key)*STEP_SEC if finished and back_key>=0 else -1.0
@@ -143,7 +174,7 @@ class Bike:
 	var crank := 0.0
 
 	func reset(i: int):
-		s = 25.0-(i+1)*WHEEL
+		s = START_S-(i+1)*WHEEL
 		v = START_SPEED
 		bank_v2 = 0.0
 		bank_apex = -1.0
@@ -152,13 +183,16 @@ class Bike:
 		st = st_max
 		following = false
 		advancing = false
-		adv_timer = 0
+		stalled_ticks = 0
+		boxed_ticks = 0
 		rear_wait = 0
 		winding = false
 		yielding_to = -1
 		yield_until = 0
+		conceding = false
 		recovering = false
 		shelter = 0.0
+		shelter_source = null
 		blocked = false
 		block_cd = 0
 		stagger = 0
@@ -174,8 +208,17 @@ class Bike:
 		dq = false
 		finished = false
 		fin_key = 0
+		home_key = -1
 		back_key = -1
+		c4_key = -1
 		straight_key = -1
+		home_lead_ticks = 0
+		hb_ticks = 0
+		bg_ticks = 0
+		wind_ticks_bg = 0
+		shelter_sum_bg = 0.0
+		shelter_from.resize(9)
+		shelter_from.fill(0.0)
 		gap_m = -1
 		spent_at = -1
 		crank = no*2.1
@@ -194,7 +237,7 @@ static func corner_factor(s:float, offset:float) -> float:
 	var bend:=smoothstep(-10.0,10.0,minf(x,LAP*0.5-x)-STRAIGHT*0.5)
 	var radius_m:=R_C*METRES
 	var width:=(maxf(INNER,offset)-MEASURE_OFFSET)*LATERAL_M
-	return radius_m/(radius_m+bend*width*cos(bank_angle(s)))
+	return radius_m/(radius_m+BEND_COST*bend*width*cos(bank_angle(s)))
 
 # 直後で最大、横並びや遠い車輪ではゼロ。複数の風よけは重ねない。
 static func shelter_at(gap:float, side:float, guided:bool) -> float:
@@ -209,16 +252,21 @@ static func _forward(b:Bike) -> float:
 
 static func _travel(b:Bike,speed:float) -> float:
 	# Lateral and forward components share one speed budget.
-	var lateral:=(b.offset-b.prev_offset)*LATERAL_M/METRES
+	var lateral:=(b.offset-b.prev_offset)*LATERAL_M*LATERAL_COST/METRES
 	var along:=sqrt(maxf(0.0,speed*speed-lateral*lateral))
 	return along*corner_factor(b.s+along*0.5,(b.offset+b.prev_offset)*0.5)
 
 static func _effort(speed:float) -> float:
 	var base:=DRAIN_START
-	return maxf(0.0,speed*speed*speed-base*base*base)*DRAIN_K/(LEAD_SPRINT*LEAD_SPRINT+LEAD_SPRINT*base+base*base)
+	var effort:=maxf(0.0,speed*speed*speed-base*base*base)*DRAIN_K/(LEAD_SPRINT*LEAD_SPRINT+LEAD_SPRINT*base+base*base)
+	# 60km/hを基準に高速域だけ消費の伸びを抑える。仕掛け距離の見積もりも共通。
+	return effort*(1.0-0.12*smoothstep(LEAD_SPRINT,TOP_SPEED,speed))
 
-static func _accel(b:Bike, speed:float) -> float:
-	return lerpf(0.014,0.006,smoothstep(ACCEL_BASE,b.max_sp,speed))
+static func _accel(b:Bike, speed:float, matching_wheel:=false) -> float:
+	var accel:=lerpf(0.014,0.006,smoothstep(ACCEL_BASE,b.max_sp,speed))
+	if b.style==1 or matching_wheel:
+		accel*=1.0+0.16*smoothstep(CRUISE,ACCEL_BASE,speed)*(1.0-smoothstep(RISE_SPEED,b.max_sp,speed))
+	return accel
 
 # 踏み始めの加速を含め、風よけなしで走り切れる距離を推定。
 static func _range_left(b:Bike) -> float:
@@ -235,7 +283,9 @@ static func _range_left(b:Bike) -> float:
 # Extra spacing required to absorb a closing speed without an abrupt stop.
 static func _reserve(rear:Bike, front:Bike) -> float:
 	var closing:=maxf(0.0,rear.v-front.v)
-	return maxf(HEADWAY_TICKS*closing,2*closing+closing*closing/(2.0*APPROACH))
+	# 横から入るときの余白だけ縮め、急な速度差を吸収する制動距離は残す。
+	var margin:=MERGE_MARGIN*maxf(HEADWAY_TICKS*closing,2*closing+closing*closing/(2.0*APPROACH))
+	return maxf(margin,closing*closing/(2.0*EMERGENCY_BRAKE))
 
 static func _pace(b:Bike,front:Bike) -> float:
 	var gap:=front.prev_s-b.s-GAP

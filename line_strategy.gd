@@ -1,8 +1,15 @@
 extends RefCounted
 # 位置取り、進路、踏み切りの判断。状態は変更せず、レースと操作ヒントから共有する。
 const R=preload("res://riding.gd")
+const SWEEP_RANGE:=R.LAP*0.54
+
+# 捲り型は先に外を走り続けず、前との距離に応じて加速の準備を始める。
+static func prepare_sweep(gap:float) -> float:
+	return SWEEP_RANGE+R.LAP*0.13+minf(gap*2.0,48.0)
 
 static func rise_priority(b:R.Bike,front:R.Bike,guide:R.Bike,remaining:float,rank:int) -> float:
+	# 打鐘後の捲り型は、位置取りのために脚を使わず助走を待つ。
+	if b.style==1 and remaining<=R.JAN_REM: return 0.0
 	var gap:=front.s-b.s
 	# 上昇して前に入るまでの時間と消耗を概算。逃げを打つ余地を残す。
 	var pace:=guide.v if guide else front.v
@@ -18,6 +25,11 @@ static func rise_priority(b:R.Bike,front:R.Bike,guide:R.Bike,remaining:float,ran
 	var wait:=b.patience*84.0+(20.0 if b.style==1 else 0.0)
 	if rank==1: wait+=46.0
 	return b.rear_wait+minf(18.0,gap*0.55)-wait
+
+# 位置取りの追走で最高速まで使わない。風よけの中なら多少の踏み増しを許す。
+static func chase_limit(b:R.Bike) -> float:
+	var reserve:=smoothstep(0.16,0.51,b.energy)
+	return lerpf(R.DRAIN_START,(55.0+3.0*b.shelter)/R.KMH_PER_UNIT,reserve)
 
 # Candidate paths run just clear of each wheel. Reject closed gaps and
 # choose the least lateral travel, preferring the inside on a tie.
@@ -77,7 +89,14 @@ static func must_launch(b:R.Bike,field:Array[R.Bike],pacer:bool,bell:bool,instru
 	# 前のラインを越える時間も必要なので、脚を使い切る危険を受け入れる。
 	if not instructed and defending_ahead and b.advancing and rem<R.LAP*1.06:
 		return true
+	# 打鐘後の自力捲りは最終B線の手前を目安にする。指示や踏み合いの判断は優先。
+	if b.style==1 and lead_gap>0 and not instructed:
+		# 助走中の消耗で仕掛けの目標がゴール側へ逃げ続けないようにする。
+		var launch:=minf(reach,SWEEP_RANGE)+minf(lead_gap*3.0,65.0)
+		if b.winding:
+			launch=maxf(launch,R.FINISH-R.FINAL_BACK+minf(lead_gap*3.0,100.0))
+		return rem<=launch
 	var attack:=reach*(1.0-0.18*b.patience)
 	attack+=minf(lead_gap*3.6,reach*0.26)*lerpf(1.0,0.65,b.patience)
-	var cover:=reach*lerpf(0.70,1.61-0.72*b.patience,threat)
+	var cover:=reach*lerpf(0.70,1.44-0.72*b.patience,threat)
 	return rem<=maxf(attack,cover)

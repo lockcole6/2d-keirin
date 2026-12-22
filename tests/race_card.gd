@@ -8,6 +8,7 @@ func _init():
 func check():
 	var game:=Game.new()
 	root.add_child(game)
+	game.missions.save_enabled=false
 	game.sound=false
 	var race:=game.race
 	race.draw_field(136)
@@ -22,6 +23,20 @@ func check():
 		game.start()
 		assert(race.me==race.field[i])
 	print("PASS all 9 car rows and 9 lineup selections")
+	game.switch(Game.GRID)
+	game.press(Vector2(240,594),0)
+	assert(game.selected==1)
+	for code in [KEY_LEFT,KEY_LEFT,KEY_RIGHT,KEY_DOWN,KEY_UP]:
+		var key:=InputEventKey.new()
+		key.keycode=code
+		key.pressed=true
+		var old:=game.selected
+		game._input(key)
+		if code in [KEY_LEFT,KEY_RIGHT]:
+			assert(game.selected==posmod(old+(1 if code==KEY_RIGHT else -1),9))
+		else:
+			assert(race.field[game.selected].no==posmod(race.field[old].no-1+(1 if code==KEY_DOWN else -1),9)+1)
+	print("PASS recommended wheel, line and car number arrow navigation")
 	# Cross in the same tick in reverse car-number order.
 	race.reset(1)
 	race.pacer=false

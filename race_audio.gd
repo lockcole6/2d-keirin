@@ -1,12 +1,21 @@
 extends Node
 # 合成時だけ専用の乱数を使う。出走表やリプレイの乱数には触れない。
-enum Cue { SELECT, CHANGE, START, BELL, LAST, HIT, MISS, FOUL, FINISH, KICK, CROWD }
+enum Cue { SELECT, CHANGE, START, BELL, LAST, HIT, MISS, FOUL, FINISH, KICK, CROWD, THROW_OK, WIN, SHUTTER }
 const RATE:=22050
-const DURATION:=[0.11,0.14,0.29,0.84,0.38,0.21,0.16,0.52,0.54,0.12,1.8]
+const DURATION:=[0.11,0.14,0.29,0.84,0.38,0.21,0.16,0.52,0.54,0.12,1.8,0.31,0.92,0.14]
 var voices:Array[AudioStreamPlayer]=[]
 var enabled:=true
+var music:=AudioStreamPlayer.new()
+
+func sync_music(on:bool,racing:bool):
+	music.volume_db=-21.0 if racing else -15.0
+	if on and not music.playing: music.play()
+	if not on and music.playing: music.stop()
+
 
 func _ready():
+	music.stream=preload("res://night.ogg")
+	add_child(music)
 	for cue in Cue.size():
 		var voice:=AudioStreamPlayer.new()
 		# 打鐘が最速0.1秒間隔でも、他の音とチャンネルを取り合わない。
@@ -75,6 +84,17 @@ static func _synth(cue:Cue) -> AudioStreamWAV:
 						a+=0.16*sin(TAU*hz*at)*exp(-8*at)
 			Cue.KICK:
 				a=0.17*sin(x*1160)*exp(-100*t)+0.27*(air-low)*exp(-27*t)
+			Cue.THROW_OK:
+				a=0.13*sin(x*1568)*exp(-11*t)
+				if t>0.055: a+=0.12*sin(x*2093)*exp(-13*(t-0.055))
+			Cue.WIN:
+				for note in 5:
+					var at:=t-note*0.09
+					if at>0:
+						var hz:float=[523,659,784,1047,1319][note]
+						a+=(0.115*sin(TAU*hz*at)+0.04*sin(PI*hz*at))*exp(-6*at)
+			Cue.SHUTTER:
+				a=(noise-air)*0.35*(exp(-85*t)+0.65*exp(-110*absf(t-0.065)))
 			Cue.CROWD:
 				a=(air-low)*0.13*(0.68-0.18*cos(x/length)+0.12*sin(x*3/length))
 		var ramp:=0.04 if cue==Cue.CROWD else 0.002

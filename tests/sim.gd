@@ -23,7 +23,7 @@ func _init():
 		for index in 9:
 			race.reset(index)
 			assert(is_equal_approx(race.me.v*Race.KMH_PER_UNIT,30.0))
-			assert(race.guide.s==25 and is_equal_approx(race.me.s,25-(index+1)*Race.WHEEL))
+			assert(race.guide.s==Race.START_S and is_equal_approx(race.me.s,Race.START_S-(index+1)*Race.WHEEL))
 			var prev:=0
 			var launch:=-1
 			while race.results.is_empty() and race.frame<1700:
@@ -42,9 +42,10 @@ func _init():
 				if not race.akaban:
 					assert(race.guide.v>=last_speed and race.guide.v<=Race.CRUISE)
 					assert(race.guide.v-last_speed<0.006)
-					if race.frame<=Race.FPS*7:
-						for rider in race.riders:
-							assert(absf(rider.v*Race.KMH_PER_UNIT-30.0)<0.4)
+					for rider in race.riders:
+						if rider==race.me: continue
+						var kmh:=rider.v*Race.KMH_PER_UNIT
+						assert(kmh>29.6 and kmh<35.8)
 				elif race.pacer:
 					assert(is_equal_approx(race.guide.v*Race.KMH_PER_UNIT,35.0))
 				prev=held
@@ -57,6 +58,8 @@ func _init():
 					# カントが緩む区間も含め、最小半径から進める距離の上限を計算。
 					var radius:=Race.R_C*Race.METRES
 					var max_step:=r.v*radius/(radius+(Race.INNER-Race.MEASURE_OFFSET)*Race.LATERAL_M)
+					# ハンドル投げの伸びは最初の1フレームが最大。
+					if r==race.me and race.throw_frame>=0: max_step+=Race.THROW_REACH*sin(PI*0.5/Race.THROW_PEAK)
 					assert(r.s>=r.prev_s and r.s-r.prev_s<=max_step+0.00001)
 					assert(absf(r.offset-r.prev_offset)<=0.35001)
 					if r.finished: assert(r.time>0 and r.fin_key<=race.frame)

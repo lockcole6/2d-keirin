@@ -9,8 +9,32 @@ ROOT = Path(__file__).resolve().parents[1]
 WEIGHTS = {"Medium": 580, "Heavy": 900}
 
 
+def strip_comments(source: str) -> str:
+    """Drop GDScript # comments while preserving '#' inside string literals."""
+    out = []
+    for line in source.splitlines():
+        quote = None
+        escaped = False
+        for i, ch in enumerate(line):
+            if escaped:
+                escaped = False
+                continue
+            if quote:
+                if ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+            elif ch in ('"', "'"):
+                quote = ch
+            elif ch == "#":
+                line = line[:i]
+                break
+        out.append(line)
+    return "\n".join(out)
+
+
 def characters():
-    text = "".join(p.read_text(encoding="utf-8-sig") for p in ROOT.glob("*.gd"))
+    text = "".join(strip_comments(p.read_text(encoding="utf-8-sig")) for p in ROOT.glob("*.gd"))
     return {ord(c) for c in text if ord(c) >= 32} | set(range(32, 127))
 
 
